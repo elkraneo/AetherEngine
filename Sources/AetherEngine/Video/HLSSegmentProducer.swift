@@ -4323,8 +4323,19 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     let original = packet.pointee.dts
                     let bumped = SourceTimestampBounds.sum(lastVideoSourceDts, 1)
                     let ptsValid = packet.pointee.pts != Int64.min
+                    // BerFlix: a picture that repeats the previous DTS with pts == dts would be
+                    // dropped below. Move it half a nominal frame later so both pictures survive
+                    // in decode order without landing on the next frame's slot.
+                    if !isLive, a53CodecKind == .hevc, original == lastVideoSourceDts,
+                       packet.pointee.pts == original, packet.pointee.duration >= 4 {
+                        let repaired = SourceTimestampBounds.sum(original, packet.pointee.duration / 2)
+                        if repaired > original {
+                            packet.pointee.pts = repaired
+                            packet.pointee.dts = repaired
+                        }
+                    }
                     if !ptsValid || bumped <= packet.pointee.pts {
-                        packet.pointee.dts = bumped
+                        packet.pointee.dts = max(packet.pointee.dts, bumped)
                         if !loggedFirstDtsBump {
                             loggedFirstDtsBump = true
                             EngineLog.emit(
