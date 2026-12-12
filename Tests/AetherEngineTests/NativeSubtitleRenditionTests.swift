@@ -185,12 +185,13 @@ struct NativeSubtitleRenditionTests {
                                                    tracks: s.tracks, table: s.table) == 900_002)
     }
 
-    @Test("an untagged track maps by position, like its select")
+    @Test("an untagged or und track maps by position, like its select")
     func untaggedTrackIsPositional() {
-        let s = session([(nil, 7, nil), ("eng", 8, nil)])
-        let tags: [String?] = [nil, "en"]
+        let s = session([(nil, 7, nil), ("eng", 8, nil), ("und", 9, nil)])
+        let tags: [String?] = [nil, "en", "und"]
         #expect(AetherEngine.nativeSubtitleTrackID(forOptionAt: 0, optionLanguageTags: tags, tracks: s.tracks, table: s.table) == 7)
         #expect(AetherEngine.nativeSubtitleTrackID(forOptionAt: 1, optionLanguageTags: tags, tracks: s.tracks, table: s.table) == 8)
+        #expect(AetherEngine.nativeSubtitleTrackID(forOptionAt: 2, optionLanguageTags: tags, tracks: s.tracks, table: s.table) == 9)
     }
 
     @Test("an option no track backs names no track")

@@ -3081,6 +3081,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             nativeSubtitleDefaultOrdinal: nativeSubtitleDefaultOrdinal,
             nativeSubtitleWholeProgram: nativeSubtitleWholeProgram,
             currentShiftSeconds: { [weak self] in (self?.playlistShiftSeconds ?? 0) + (self?.subtitleStreamStartSeconds ?? 0) },
+            sourceOriginSeconds: { [weak self] in self?.sourceStartSeconds ?? 0 },
             segmentPlacedHandler: segmentPlacedHandler,
             segmentServedHandler: segmentServedHandler
         )
@@ -5820,7 +5821,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
         restartLock.lock()
         let stores = nativeSubtitleCueStoresForSession
         restartLock.unlock()
-        stores.forEach { $0.setShiftSeconds(seconds) }
+        let origin = sourceStartSeconds
+        stores.forEach { $0.setShiftSeconds(seconds, sourceOrigin: origin) }
         onPlaylistShiftChanged?(seconds, seamItemSeconds)
     }
 

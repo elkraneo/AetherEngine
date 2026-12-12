@@ -820,8 +820,10 @@ extension AetherEngine {
         isLive: Bool, hasEmbeddedDrainTargets: Bool, hasSource: Bool,
         advanceReach: Double, ocrArmed: Bool, hasBitmapDrainTarget: Bool
     ) -> SubtitleForwardPrefetchRole? {
-        guard !isLive, hasEmbeddedDrainTargets, hasSource else { return nil }
-        if ocrArmed || advanceReach > 0 { return .readAhead }
+        guard !isLive, hasSource else { return nil }
+        if ocrArmed { return .readAhead }
+        guard hasEmbeddedDrainTargets else { return nil }
+        if advanceReach > 0 { return .readAhead }
         return hasBitmapDrainTarget ? .landingWindow : nil
     }
 
@@ -2824,7 +2826,7 @@ extension AetherEngine {
             // Language-tagged tracks now select nothing on a failed match; only language-less
             // tracks keep the positional fallback.
             var selected: AVMediaSelectionOption?
-            if ordinal < tracks.count, let lang = tracks[ordinal].language {
+            if ordinal < tracks.count, let lang = tracks[ordinal].language, LanguageTag(lang) != nil {
                 let rank = NativeSubtitleTrack.sameLanguageRank(of: ordinal, in: tracks)
                 let tags = group.options.map { $0.extendedLanguageTag }
                 if let idx = Self.nativeOptionIndex(forLanguage: lang, rank: rank, optionLanguageTags: tags) {
@@ -3163,11 +3165,11 @@ extension AetherEngine {
     ) -> Int? {
         let count = min(tracks.count, table.count)
         let tagged = (0..<count).first { ordinal in
-            guard let lang = tracks[ordinal].language else { return false }
+            guard let lang = tracks[ordinal].language, LanguageTag(lang) != nil else { return false }
             let rank = NativeSubtitleTrack.sameLanguageRank(of: ordinal, in: tracks)
             return nativeOptionIndex(forLanguage: lang, rank: rank, optionLanguageTags: optionLanguageTags) == optionIndex
         }
-        let ordinal = tagged ?? (optionIndex < count && tracks[optionIndex].language == nil ? optionIndex : nil)
+        let ordinal = tagged ?? (optionIndex < count && LanguageTag(tracks[optionIndex].language) == nil ? optionIndex : nil)
         guard let ordinal else { return nil }
         return table[ordinal].externalID ?? table[ordinal].sourceStreamIndex
     }

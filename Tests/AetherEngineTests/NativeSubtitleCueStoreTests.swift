@@ -55,4 +55,16 @@ final class NativeSubtitleCueStoreTests: XCTestCase {
         XCTAssertEqual(store.snapshotCues().map(\.placement), [left, right])
         XCTAssertEqual(store.allCues().map(\.text), ["line"])
     }
+
+    func test_displayAxisStoreExcludesContainerOriginFromShift() {
+        let store = NativeSubtitleCueStore(usesDisplayAxis: true)
+        // Blu-ray .m2ts starts at 5400s (1h30m) with +2s post-start placement drift.
+        store.setShiftSeconds(5402, sourceOrigin: 5400)
+        store.replaceCues([cue(1, 10, 12, "hello"), cue(2, 60, 62, "world")])
+        let win = store.cuesInWindow(start: 0, end: 30)
+        XCTAssertEqual(win.count, 1)
+        XCTAssertEqual(win[0].text, "hello")
+        XCTAssertEqual(win[0].start, 8, accuracy: 0.0001)
+        XCTAssertEqual(store.readMaxCueEnd(), 60, accuracy: 0.0001)
+    }
 }

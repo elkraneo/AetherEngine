@@ -538,7 +538,7 @@ public final class AetherEngine: ObservableObject {
     /// happened. Instead the scrub stays in flight and a landing watch on `$renderedTime` closes it when
     /// the picture actually reaches the target, bounded by `nativeScrubLandingBudgetSeconds` so a source
     /// that never serves it degrades to `.stalled` rather than latching the signal (AE#38 follow-up).
-    func setNativeScrubSeek(inFlight: Bool, target: Double?) {
+    func setNativeScrubSeek(inFlight: Bool, target: Double?, playlistTarget: Double? = nil) {
         if inFlight {
             // A restart that a programmatic seek caused is that seek's business: it owns the landing, its
             // own target is where the picture will end up, and the restart segment can sit a segment below
@@ -553,6 +553,16 @@ public final class AetherEngine: ObservableObject {
                 nativeScrubSeekTarget = nil
                 recomputeSeekSignal()
                 return
+            }
+            if !scrubRestartOwnedByProgrammaticSeek, !isLive {
+                let itemTarget = max(0, playlistTarget ?? (
+                    PresentationAxis.source(displayTime: target, origin: sourcePresentationOrigin)
+                    - playlistShiftSeconds
+                ))
+                let existing = nativeScrubRecoveryTargetMirror.get()
+                if existing == nil || abs((existing ?? 0) - itemTarget) > 8.0 {
+                    recordNativeScrubRecoveryTarget(itemSeconds: itemTarget)
+                }
             }
             if let open = nativeScrubSeekTicket, open.target != target {
                 closeSeekTicket(&nativeScrubSeekTicket, with: .superseded)
@@ -656,6 +666,15 @@ public final class AetherEngine: ObservableObject {
 
     /// Forwarder; for push updates subscribe to `clock.$currentTime` (objectWillChange does NOT fire on ticks).
     public var currentTime: Double { clock.currentTime }
+
+    /// Rendered frame position on the 0-based display axis (tracks the rendered picture like
+    /// `sourceTime`, while subtracting `sourcePresentationOrigin` so non-zero-PTS containers such
+    /// as Blu-ray `.m2ts` stay on the 0-based resume, scrubber, and sidecar axis).
+    public var renderedDisplayTime: Double {
+        guard clock.sourceTime.isFinite else { return clock.sourceTime }
+        if displayAxisIsItemAxis || isLive { return clock.sourceTime }
+        return PresentationAxis.display(sourcePTS: clock.sourceTime, origin: sourcePresentationOrigin)
+    }
 
     /// Deactivate the shared `AVAudioSession` when playback is torn down for good. Default `false`.
     ///
@@ -3815,8 +3834,74 @@ public final class AetherEngine: ObservableObject {
     /// Off-main mirror of `pendingRecoverySeekClockTarget` so the session's wedge re-anchor can aim
     /// the producer at the pending target (#93 retest). Kept in sync via `setPendingRecoverySeekTarget`.
     let recoverySeekTargetMirror = AtomicOptionalDouble()
+    /// BerFlix: off-main mirror of an AVKit-initiated native scrub target (item/playlist-axis seconds)
+    /// so backpressure-wedge and stall recovery aim at the user's scrub destination rather than the
+    /// frozen pre-scrub frame. Kept separate from `pendingRecoverySeekClockTarget` so it never holds
+    /// `clock.currentTime` or interferes with programmatic `seek(to:)`.
+    let nativeScrubRecoveryTargetMirror = AtomicOptionalDouble()
+    var nativeScrubRecoveryInitialRendered: Double = 0
+    var nativeScrubRecoveryProgressAccum: Double = 0
+    var lastRenderedForNativeScrubRecovery: Double = 0
     var pendingSeekProgressAccum: Double = 0
     var lastRenderedForPendingSeek: Double = 0
+
+    /// Active recovery seek target in item/playlist-axis seconds: a programmatic `seek(to:)` takes
+    /// precedence, otherwise an unlanded native AVKit scrub target owns recovery aim.
+    var effectiveRecoverySeekClockTarget: Double? {
+        pendingRecoverySeekClockTarget ?? nativeScrubRecoveryTargetMirror.get()
+    }
+
+    /// Record an AVKit-initiated scrub destination (in `AVPlayerItem` / playlist-axis seconds,
+    /// e.g. from `AVPlayerViewControllerDelegate.timeToSeekAfterUserNavigatedFrom`) so stall and
+    /// backpressure-wedge recovery aim at the user's seek target instead of the frozen pre-scrub frame.
+    public func noteNativeScrubTarget(itemSeconds: Double) {
+        guard itemSeconds.isFinite, !isLive else { return }
+        recordNativeScrubRecoveryTarget(itemSeconds: max(0, itemSeconds))
+    }
+
+    func recordNativeScrubRecoveryTarget(itemSeconds: Double) {
+        let clamped = max(0, itemSeconds)
+        let rendered = nativeHost?.renderedTime ?? renderedPositionMirror.get()
+        nativeScrubRecoveryInitialRendered = rendered
+        lastRenderedForNativeScrubRecovery = rendered
+        nativeScrubRecoveryProgressAccum = 0
+        nativeScrubRecoveryTargetMirror.set(clamped)
+    }
+
+    func clearNativeScrubRecoveryTarget() {
+        nativeScrubRecoveryTargetMirror.set(nil)
+        nativeScrubRecoveryInitialRendered = 0
+        nativeScrubRecoveryProgressAccum = 0
+        lastRenderedForNativeScrubRecovery = 0
+    }
+
+    func reconcileNativeScrubRecoveryTarget(rendered: Double) {
+        guard let target = nativeScrubRecoveryTargetMirror.get() else { return }
+        if Self.pendingSeekHasRenderedLandingEvidence(
+            rendered: rendered,
+            target: target,
+            initialRendered: nativeScrubRecoveryInitialRendered,
+            completionRenderedTimePublished: false
+        ) {
+            clearNativeScrubRecoveryTarget()
+            return
+        }
+        let prev = lastRenderedForNativeScrubRecovery
+        if rendered > prev, rendered - prev < 1.0 {
+            nativeScrubRecoveryProgressAccum += (rendered - prev)
+            if Self.isPendingSeekStale(progressWhilePending: nativeScrubRecoveryProgressAccum) {
+                EngineLog.emit(
+                    "[AetherEngine] native scrub recovery target "
+                    + String(format: "%.2f", target)
+                    + "s dropped (playback resumed elsewhere)",
+                    category: .engine
+                )
+                clearNativeScrubRecoveryTarget()
+                return
+            }
+        }
+        lastRenderedForNativeScrubRecovery = rendered
+    }
 
     /// Single write path for the recovery seek intent: the MainActor field and its off-main mirror
     /// must never diverge (a stale mirror would teleport a wedge re-anchor to a retired target).
@@ -3904,8 +3989,9 @@ public final class AetherEngine: ObservableObject {
         // this line runs on the main actor in the one state where that server is not answering. The
         // reporter measured 13.3 s of fully blocked app on such a read, returning 30 ms after the
         // watchdog fired. The mirror is written by the periodic observer and costs a lock.
+        let pendingTarget = effectiveRecoverySeekClockTarget
         let anchor = Self.recoveryAnchorPosition(
-            frozenPosition: position, pendingSeekTarget: pendingRecoverySeekClockTarget,
+            frozenPosition: position, pendingSeekTarget: pendingTarget,
             currentRendered: renderedPositionMirror.get())
         stallRecoveryWindowUntil = Date().addingTimeInterval(Self.stallRecoveryWindowSeconds)
         EngineLog.emit(
@@ -3913,7 +3999,7 @@ public final class AetherEngine: ObservableObject {
             + "\(String(format: "%.2f", anchor))s"
             + Self.recoveryAnchorLogSuffix(
                 anchor: anchor, position: position,
-                pendingSeekTarget: pendingRecoverySeekClockTarget),
+                pendingSeekTarget: pendingTarget),
             category: .engine
         )
         item.cancelPendingSeeks()
@@ -4465,8 +4551,9 @@ public final class AetherEngine: ObservableObject {
             allowPausedConsumer: allowPausedConsumer) else { return }
         // AE#422: mirror, not `currentTime()`. See `reengageStalledConsumer`; this path runs one
         // grace window deeper into the same stall.
+        let pendingTarget = effectiveRecoverySeekClockTarget
         let anchor = Self.recoveryAnchorPosition(
-            frozenPosition: position, pendingSeekTarget: pendingRecoverySeekClockTarget,
+            frozenPosition: position, pendingSeekTarget: pendingTarget,
             currentRendered: renderedPositionMirror.get())
         stallRecoveryWindowUntil = Date().addingTimeInterval(Self.stallRecoveryWindowSeconds)
         // AE#442: this reload swaps the item under a session that stays whole, so a playhead parked
@@ -4504,7 +4591,7 @@ public final class AetherEngine: ObservableObject {
             + (isLive ? liveTarget : "\(String(format: "%.2f", anchor))s")
             + Self.recoveryAnchorLogSuffix(
                 anchor: anchor, position: position,
-                pendingSeekTarget: pendingRecoverySeekClockTarget)
+                pendingSeekTarget: pendingTarget)
             + (replacementURL == nil ? " (same URL, same host)" : " (new playlist URL, same source and cache)"),
             category: .engine
         )
@@ -5808,6 +5895,7 @@ public final class AetherEngine: ObservableObject {
         nativeSubtitleReanchorTask?.cancel()
         nativeSubtitleReanchorTask = nil
         setPendingRecoverySeekTarget(nil)
+        clearNativeScrubRecoveryTarget()
         nativeSubtitleTrackTable = []
         nativeSubtitleReapplyOrdinal = nil
         nativeSubtitleMarkerOrdinal = nil
@@ -8288,6 +8376,7 @@ public final class AetherEngine: ObservableObject {
         } else {
             // #93 retest: remember the target as recovery intent BEFORE awaiting; a wedged seek
             // never lands and the recovery chain must aim here, not at the frozen clock.
+            clearNativeScrubRecoveryTarget()
             setPendingRecoverySeekTarget(clockTarget)
             refreshNativeBufferedPosition()
             pendingSeekProgressAccum = 0
@@ -10755,6 +10844,7 @@ public final class AetherEngine: ObservableObject {
         airPlayServedMasterToReceiver = false
         extractorYieldState.deactivate()
         setPendingRecoverySeekTarget(nil)
+        clearNativeScrubRecoveryTarget()
         // #127: readiness + deferred host seeks are session-scoped; the host-side sink can't clear them
         // once nativeCancellables are gone.
         isSessionReady = false

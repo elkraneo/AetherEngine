@@ -30,9 +30,16 @@ final class NativeSubtitleCueStore: @unchecked Sendable {
     /// AE#1052: a bitmap rendition has no tap or reader behind it. Only the OCR worker or a sidecar
     /// fill puts cues in, and only while one of them runs on this store.
     let fillsOnDemand: Bool
+    /// BerFlix: true when cues are on the 0-based display axis (external sidecars) rather than the
+    /// video container's raw source-PTS axis. Container origin (`sourceStartSeconds`) is excluded
+    /// from shift subtraction so a Blu-ray `.m2ts` non-zero starting PTS never shifts external cues.
+    let usesDisplayAxis: Bool
     private var runningFills = 0
 
-    init(fillsOnDemand: Bool = false) { self.fillsOnDemand = fillsOnDemand }
+    init(fillsOnDemand: Bool = false, usesDisplayAxis: Bool = false) {
+        self.fillsOnDemand = fillsOnDemand
+        self.usesDisplayAxis = usesDisplayAxis
+    }
 
     func fillStarted() { lock.lock(); runningFills += 1; lock.unlock() }
     func fillEnded() { lock.lock(); runningFills = max(0, runningFills - 1); lock.unlock() }
@@ -63,7 +70,11 @@ final class NativeSubtitleCueStore: @unchecked Sendable {
         return "\(Int((start * 1000).rounded()))|\(Int((end * 1000).rounded()))|\(text)"
     }
 
-    func setShiftSeconds(_ s: Double) { lock.lock(); shiftSeconds = s; lock.unlock() }
+    func setShiftSeconds(_ s: Double, sourceOrigin: Double = 0) {
+        lock.lock()
+        shiftSeconds = usesDisplayAxis ? s - sourceOrigin : s
+        lock.unlock()
+    }
 
     /// Set once the reader has read the track to EOF, so a whole-program .vtt consumer knows every cue is present (Sodalite#32).
     func markFinished() { lock.lock(); finished = true; externalFill = .none; lock.unlock() }

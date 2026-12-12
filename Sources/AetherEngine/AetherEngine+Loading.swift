@@ -1261,7 +1261,7 @@ extension AetherEngine {
                 // Fold playlist-axis segment time onto the published display axis (#38); the origin keeps a disc
                 // scrub target 0-based like currentTime (0 off disc). nil clears without disturbing the last value.
                 let target = playlistTime.map { self.displaySeconds(forPlaylistSeconds: $0) }
-                self.setNativeScrubSeek(inFlight: inFlight, target: target)
+                self.setNativeScrubSeek(inFlight: inFlight, target: target, playlistTarget: playlistTime)
                 // #112: a producer restart settles here (out-of-range fetch on a fast-forward, or a wedge reconcile)
                 // without going through seek()'s landing, so the embedded PGS side reader is never re-armed. Give it
                 // a debounced re-anchor once the restart run drains; it no-ops unless the retained store fails to
@@ -1287,7 +1287,9 @@ extension AetherEngine {
         }
         // #93 retest: let the wedge re-anchor aim the producer at a pending unlanded user seek target
         // instead of the frozen clock (same decision the nudge and stage-2 reload apply).
-        session.recoverySeekTargetProvider = { [recoverySeekTargetMirror] in recoverySeekTargetMirror.get() }
+        session.recoverySeekTargetProvider = { [recoverySeekTargetMirror, nativeScrubRecoveryTargetMirror] in
+            recoverySeekTargetMirror.get() ?? nativeScrubRecoveryTargetMirror.get()
+        }
         // A damaged stretch ahead, from an audio hole the video lost too. Skipped when the playhead
         // gets there (`skipDamagedStretchIfReached`).
         session.onDamagedStretch = { [weak self] from, resume in
@@ -1543,7 +1545,9 @@ extension AetherEngine {
         // lazily on selection). The shift is applied after start() once the playlist shift is known.
         if session.enableNativeSubtitleTrackForSession,
            (!nativeSubtitleTrackTable.isEmpty || hasCC608 || hasBitmapOCRTrack) {
-            session.nativeSubtitleCueStoresForSession = nativeSubtitleTrackTable.map { _ in NativeSubtitleCueStore() }
+            session.nativeSubtitleCueStoresForSession = nativeSubtitleTrackTable.map {
+                NativeSubtitleCueStore(usesDisplayAxis: $0.externalID != nil)
+            }
             session.nativeSubtitleLanguagesForSession = nativeSubtitleTrackTable.map { $0.language }
             session.nativeSubtitleRenditionInfosForSession = renditionInfos
             // Sodalite#32: stream indices arm the producer's subtitle pump tap, which harvests cue packets
@@ -1585,7 +1589,8 @@ extension AetherEngine {
             // bitmap decode + OCR must never run; the worker reads the packet store instead.
             for (i, entry) in bitmapEntries.enumerated() {
                 let ordinal = session.nativeSubtitleCueStoresForSession.count
-                session.nativeSubtitleCueStoresForSession.append(NativeSubtitleCueStore(fillsOnDemand: true))
+                session.nativeSubtitleCueStoresForSession.append(
+                    NativeSubtitleCueStore(fillsOnDemand: true, usesDisplayAxis: entry.externalID != nil))
                 session.nativeSubtitleLanguagesForSession.append(entry.language)
                 session.nativeSubtitleRenditionInfosForSession.append(bitmapInfos[i])
                 session.nativeSubtitleSourceStreamIndicesForSession.append(nil)
@@ -1711,7 +1716,8 @@ extension AetherEngine {
             let stores = session.nativeSubtitleCueStoresForSession
             if !stores.isEmpty {
                 let shift = session.playlistShiftSeconds
-                stores.forEach { $0.setShiftSeconds(shift) }
+                let origin = session.sourceStartSeconds
+                stores.forEach { $0.setShiftSeconds(shift, sourceOrigin: origin) }
                 nativeSubtitleReaderParams = (url: url, stores: stores)
                 // #88: load-declared external tracks fill their stores with one whole-file decode
                 // each (no side demuxer); embedded tracks keep the pump-tap / reader paths below.
@@ -1833,6 +1839,7 @@ extension AetherEngine {
                 // AE#38 follow-up: a native scrub's in-flight window ends when the PICTURE reaches the
                 // scrub target, not when the coalesced restart run drains.
                 self.checkPendingScrubLanding(rendered: value)
+                self.reconcileNativeScrubRecoveryTarget(rendered: value)
                 // #65: mirror AVPlayer's rendered (playlist-axis) position for off-main wedge re-anchoring.
                 self.renderedPositionMirror.set(value)
                 // #368: on a sequential origin the "source PTS" of a rendered frame is whatever the

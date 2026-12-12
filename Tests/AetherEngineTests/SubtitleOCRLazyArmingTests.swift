@@ -53,6 +53,31 @@ struct SubtitleOCRLazyArmingTests {
     }
 
     @MainActor
+    @Test("native-only bitmap selection with no overlay track arms the OCR worker and read-ahead prefetch")
+    func nativeOnlyBitmapSelectionArmsWorker() throws {
+        let engine = try engineWithBitmapTrack()
+        defer { engine.cancelSubtitleOCRWorker() }
+        engine.activeEmbeddedSubtitleStreamIndex = -1
+        engine.syncSubtitleOCRWithNativeSelection(ordinal: 1)
+        #expect(engine.subtitleOCRArmedOrdinal == 1)
+        #expect(AetherEngine.subtitleForwardPrefetchRole(
+            isLive: false, hasEmbeddedDrainTargets: false, hasSource: true,
+            advanceReach: 0, ocrArmed: true, hasBitmapDrainTarget: false) == .readAhead)
+    }
+
+    @MainActor
+    @Test("OCR coverage window bounds upper edge against sourcePresentationOrigin + duration")
+    func coverageWindowIncludesSourcePresentationOrigin() throws {
+        let engine = try engineWithBitmapTrack()
+        defer { engine.cancelSubtitleOCRWorker() }
+        engine.sourcePresentationOrigin = 5400
+        engine.duration = 8700
+        engine.clock.sourceTime = 9000
+        let state = engine.subtitleOCRCoverageState(ordinal: 1)
+        #expect(state.contains("window=9000.0-9240.0"))
+    }
+
+    @MainActor
     @Test("re-selecting the armed ordinal keeps the running worker")
     func reselectKeepsWorker() throws {
         let engine = try engineWithBitmapTrack()

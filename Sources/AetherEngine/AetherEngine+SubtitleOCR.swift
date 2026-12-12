@@ -71,7 +71,8 @@ extension AetherEngine {
         let wanted = ordinal.flatMap { o -> (ordinal: Int, stream: Int32)? in
             guard o < nativeSubtitleTrackTable.count, nativeSubtitleTrackTable[o].needsOCR,
                   let source = nativeSubtitleTrackTable[o].sourceStreamIndex,
-                  Int32(source) == activeEmbeddedSubtitleStreamIndex else { return nil }
+                  activeEmbeddedSubtitleStreamIndex < 0
+                      || Int32(source) == activeEmbeddedSubtitleStreamIndex else { return nil }
             return (o, Int32(source))
         }
         if let wanted {
@@ -96,7 +97,7 @@ extension AetherEngine {
               let cursor = subtitleOCRCursors[ordinal] else { return false }
         let from = sourceTime
         var through = from + Self.subtitleOCRLeadSeconds
-        if duration > 0 { through = min(through, duration) }
+        if duration > 0 { through = min(through, sourcePresentationOrigin + duration) }
         return Self.subtitleOCRWindowCovered(
             harvestRead: packets.hasReadSpan(from: from, through: through),
             undecodedPackets: packets.entries(streamIndex: Int32(source),
@@ -108,7 +109,7 @@ extension AetherEngine {
     func subtitleOCRCoverageState(ordinal: Int) -> String {
         let from = sourceTime
         var through = from + Self.subtitleOCRLeadSeconds
-        if duration > 0 { through = min(through, duration) }
+        if duration > 0 { through = min(through, sourcePresentationOrigin + duration) }
         let cursor = subtitleOCRCursors[ordinal].map { String(format: "%.2f", $0.lastDecodedPts) } ?? "nil"
         var read = "?", undecoded = "?"
         if ordinal < nativeSubtitleTrackTable.count,
